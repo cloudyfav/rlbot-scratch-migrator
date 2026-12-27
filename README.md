@@ -23,3 +23,8 @@ Linux
 ```
 
 The converter writes `project.sb3`, `bot.toml` and, when available, `loadout.toml`.
+
+## Options and behavior
+
+- You can give a `.cfg` instead. A matching adjacent `.sb3` is discovered automatically. Choose a config explicitly if more than one matches. Files referenced by the config must be under its folder.
+- `--pretend-blue` rotates orange players into the blue perspective. `--actual-team` preserves their team. With no override, the converter follows the config and assumes false for a standalone project with no setting.
