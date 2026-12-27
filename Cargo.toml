@@ -1,0 +1,9 @@
+[package]
+name = "rlbot-scratch-migrator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "deflate"] }
