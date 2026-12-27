@@ -1,4 +1,8 @@
-use crate::{blocks::*, helpers::*};
+use crate::{
+    blocks::*,
+    helpers::*,
+    sprites::{self, Sprites},
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value as V};
 use std::collections::HashSet;
@@ -14,36 +18,46 @@ fn send(key: &str) -> V {
         json!({"BROADCAST_INPUT":raw(json!([1,[11,format!("v4 · {key}"),format!("v4.msg.{key}")]]))}),
     )
 }
-fn stage(g: &mut Builder) -> Result<()> {
+fn packet_event(b: &V) -> bool {
+    b["opcode"] == "event_whenbroadcastreceived"
+        && b["fields"]["BROADCAST_OPTION"][0]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("New RLBot Data"))
+}
+fn stage(g: &mut Builder, sprites: &Sprites, packet_message: Option<&V>) -> Result<()> {
     ensure!(
         g.t["broadcasts"].get("v4.msg.start").is_none(),
         "reserved start broadcast"
     );
     g.t["broadcasts"]["v4.msg.start"] = json!("v4 · start");
-    g.top(
-        vec![
-            block("event_whenflagclicked", json!({})),
-            set("started", json!(0)),
-            set("frame", json!(-1)),
-            sw("connect", json!({"PORT":23239})),
-            sw("initComplete", json!({})),
-            sw("waitDisconnect", json!({})),
-            stop_all(),
-        ],
-        620,
-    );
-    g.top(
-        vec![
-            sw("onTick", json!({})),
-            sw("sendController", json!({})),
-            set("frame", frame()),
-            cond(
-                eq(local("started"), json!(0)),
-                vec![set("started", json!(1)), send("start")],
-            ),
-        ],
-        650,
-    );
+    let mut start = vec![block("event_whenflagclicked", json!({}))];
+    start.extend(sprites.initialize());
+    start.extend([
+        set("started", json!(0)),
+        set("frame", json!(-1)),
+        sw("connect", json!({"PORT":23239})),
+        sw("initComplete", json!({})),
+        sw("waitDisconnect", json!({})),
+        stop_all(),
+    ]);
+    g.top(start, 620 + 340 * sprites.names().len() as i64);
+    let mut on_packet = vec![
+        sw("onTick", json!({})),
+        sw("sendController", json!({})),
+        set("frame", frame()),
+        cond(
+            eq(local("started"), json!(0)),
+            vec![set("started", json!(1)), send("start")],
+        ),
+    ];
+    if let Some(message) = packet_message {
+        on_packet.push(block("control_repeat", json!({"TIMES":2})));
+        on_packet.push(block(
+            "event_broadcast",
+            json!({"BROADCAST_INPUT":raw(json!([1,[11,message[0],message[1]]]))}),
+        ));
+    }
+    g.top(on_packet, if packet_message.is_some() { 850 } else { 650 });
     Ok(())
 }
 fn stop_all() -> V {
@@ -53,11 +67,18 @@ fn stop_all() -> V {
 }
 pub const BACKDROP: &str = "d156f257eca66bc690dcaf88229cfd4c";
 
-fn strip_visuals(t: &mut V) -> Result<()> {
+fn strip_visuals(t: &mut V, preserve_motion: bool) -> Result<()> {
     let bs = t["blocks"].as_object_mut().context("missing block map")?;
     let ids: Vec<_> = bs
         .iter()
         .filter(|(_, b)| {
+            if preserve_motion
+                && b["opcode"]
+                    .as_str()
+                    .is_some_and(|op| op.starts_with("motion_"))
+            {
+                return false;
+            }
             matches!(
                 b["opcode"].as_str(),
                 Some(
@@ -140,46 +161,13 @@ fn strip_visuals(t: &mut V) -> Result<()> {
     Ok(())
 }
 
-fn stage_only(d: &mut V) -> Result<()> {
-    let ts = d["targets"].as_array_mut().context("missing targets")?;
-    let mut scene = ts
-        .iter()
-        .find(|t| t["isStage"] == true)
-        .context("missing stage")?
-        .clone();
-    let mut bot = ts
-        .iter()
-        .find(|t| t["name"] == "player-1" && t["isStage"] == false)
-        .context("missing player-1")?
-        .clone();
-    for t in ts
-        .iter()
-        .filter(|t| t["isStage"] != true && car(t["name"].as_str().unwrap_or("")).is_none())
-    {
-        ensure!(
-            !t["blocks"].as_object().unwrap().values().any(|b| matches!(
-                b["opcode"].as_str(),
-                Some(
-                    "data_setvariableto"
-                        | "data_changevariableby"
-                        | "data_addtolist"
-                        | "data_replaceitemoflist"
-                        | "event_broadcast"
-                        | "event_broadcastandwait"
-                )
-            )),
-            "{} has extra logic that may affect the bot, cannot discard safely",
-            t["name"]
-        );
-    }
-    strip_visuals(&mut scene)?;
-    strip_visuals(&mut bot)?;
+fn merge(scene: &mut V, t: &V) -> Result<()> {
     for group in ["blocks", "variables", "lists", "broadcasts", "comments"] {
         if scene[group].is_null() {
             scene[group] = json!({});
         }
         let map = scene[group].as_object_mut().context("malformed stage")?;
-        if let Some(extra) = bot[group].as_object() {
+        if let Some(extra) = t[group].as_object() {
             for (id, value) in extra {
                 ensure!(
                     !map.contains_key(id) || (group == "broadcasts" && map[id] == *value),
@@ -188,6 +176,67 @@ fn stage_only(d: &mut V) -> Result<()> {
                 map.insert(id.clone(), value.clone());
             }
         }
+    }
+    Ok(())
+}
+
+fn stage_only(d: &mut V) -> Result<Sprites> {
+    let ts = d["targets"].as_array_mut().context("missing targets")?;
+    let needed = sprites::referenced(ts)?;
+    let mut sprites = Sprites::default();
+    sprites.targets = ts
+        .iter()
+        .filter(|t| t["isStage"] != true)
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    let mut scene = ts
+        .iter()
+        .find(|t| t["isStage"] == true)
+        .context("missing stage")?
+        .clone();
+    strip_visuals(&mut scene, false)?;
+    let original = if needed.is_empty() {
+        None
+    } else {
+        Some(std::mem::replace(&mut scene["blocks"], json!({})))
+    };
+    let mut active = ts
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t["isStage"] != true)
+        .collect::<Vec<_>>();
+    active.sort_by_key(|(index, t)| {
+        std::cmp::Reverse(t["layerOrder"].as_u64().unwrap_or(*index as u64))
+    });
+    for (_, t) in active {
+        let name = t["name"].as_str().context("missing sprite name")?;
+        let custom = needed.contains(name);
+        if name == "player-1" || custom {
+            let mut item = t.clone();
+            strip_visuals(&mut item, custom)?;
+            if custom {
+                sprites.register(&mut item)?;
+            }
+            merge(&mut scene, &item)?;
+        } else if name == "ball" {
+            ensure!(
+                !t["blocks"].as_object().unwrap().values().any(|b| matches!(
+                    b["opcode"].as_str(),
+                    Some(
+                        "data_setvariableto"
+                            | "data_changevariableby"
+                            | "data_addtolist"
+                            | "data_replaceitemoflist"
+                            | "event_broadcast"
+                            | "event_broadcastandwait"
+                    )
+                )),
+                "{name} has extra logic that may affect the bot, cannot discard safely"
+            );
+        }
+    }
+    if let Some(original) = original {
+        merge(&mut scene, &json!({"blocks":original}))?;
     }
     let mut comments = scene["comments"].take();
     comments.as_object_mut().unwrap().retain(|_, v| {
@@ -206,9 +255,15 @@ fn stage_only(d: &mut V) -> Result<()> {
     }
     *ts = vec![scene];
     d["monitors"] = json!([]);
-    Ok(())
+    Ok(sprites)
 }
-fn packet_object(src: &V, b: &V, key: &str, discard: &mut HashSet<String>) -> Result<String> {
+fn object(
+    sprites: &Sprites,
+    src: &V,
+    b: &V,
+    key: &str,
+    discard: &mut HashSet<String>,
+) -> Result<String> {
     let id = b["inputs"][key][1]
         .as_str()
         .context("dynamic object selector unsupported")?;
@@ -216,15 +271,23 @@ fn packet_object(src: &V, b: &V, key: &str, discard: &mut HashSet<String>) -> Re
         .as_str()
         .context("unsupported object selector")?;
     ensure!(
-        obj == "ball" || car(obj).is_some(),
-        "no packet data for {obj}"
+        sprites::packet(obj) || sprites.has(obj),
+        "missing or unsupported sprite {obj} for {key}"
     );
     discard.insert(id.to_owned());
     Ok(obj.to_owned())
 }
-fn direction(n: usize) -> V {
-    let degrees = div(mul(yaw(index(n)), json!(180)), json!(std::f64::consts::PI));
-    sub(bin("mod", add(degrees, json!(89)), json!(360)), json!(179))
+fn selector(b: &V, key: &str, discard: &mut HashSet<String>) -> Result<V> {
+    let input = &b["inputs"][key];
+    ensure!(!input[1].is_null(), "missing {key} input");
+    if let Some(shadow) = input[2].as_str() {
+        discard.insert(shadow.to_string());
+    }
+    if input[1].is_string() || matches!(input[1][0].as_i64(), Some(12 | 13)) {
+        Ok(raw(json!([3, input[1], [10, ""]])))
+    } else {
+        Ok(raw(json!([1, input[1]])))
+    }
 }
 fn vector_op(op: &str) -> bool {
     matches!(
@@ -328,7 +391,7 @@ fn mark_writes<'a>(
     }
     Ok(marked)
 }
-fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
+fn convert_stage(t: &mut V, blue: bool, sprites: &Sprites) -> Result<usize> {
     let src = t["blocks"].clone();
     let needs_marker = src.as_object().unwrap().values().any(|b| {
         b["opcode"] == "control_wait"
@@ -365,7 +428,13 @@ fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
     }
     let mut g = Builder::new(t, 0)?;
     let mut discard = HashSet::<String>::new();
-    stage(&mut g)?;
+    let message = src
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|b| packet_event(b) && sprites.names().len() > 0)
+        .map(|b| &b["fields"]["BROADCAST_OPTION"]);
+    stage(&mut g, sprites, message)?;
     for (id, b) in src.as_object().unwrap() {
         let Some(op) = b["opcode"].as_str() else {
             continue;
@@ -381,13 +450,11 @@ fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
         let num = |k: &str| input(k, json!(0));
         let vec = |k: &str| input(k, json!("[0,0,0]"));
 
+        let owner = sprites.owner(id);
+        let source = owner.unwrap_or("player-1");
         let new = match op {
             "event_whenflagclicked" => receive("start"),
-            "event_whenbroadcastreceived"
-                if b["fields"]["BROADCAST_OPTION"][0]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("New RLBot Data")) =>
-            {
+            "event_whenbroadcastreceived" if packet_event(b) && message.is_none() => {
                 sw("onTick", json!({}))
             }
             "control_forever" | "control_repeat_until" | "control_repeat" => {
@@ -395,7 +462,7 @@ fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
                     append_step(
                         &mut g,
                         id,
-                        if needs_marker {
+                        if needs_marker && owner.is_none() {
                             cond(eq(local("last input"), local("frame")), vec![tick()])
                         } else {
                             tick()
@@ -432,50 +499,90 @@ fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
             }
             "control_wait" => call("wait seconds", vec![num("DURATION")]),
             "motion_xposition" | "motion_yposition" => comp(
-                position("player-1", false),
+                sprites::location(source, false),
                 if op == "motion_xposition" { "x" } else { "y" },
             ),
-            "motion_direction" => direction(1),
+            "motion_direction" => sprites::facing(source)?,
+            "motion_goto_menu" | "motion_pointtowards_menu" if owner.is_some() => continue,
+            _ if owner.is_some() && op.starts_with("motion_") => {
+                let key = match op {
+                    "motion_goto" => Some("TO"),
+                    "motion_pointtowards" => Some("TOWARDS"),
+                    _ => None,
+                };
+                let other = key
+                    .map(|k| object(sprites, &src, b, k, &mut discard))
+                    .transpose()?;
+                sprites::motion(source, op, b, other.as_deref())
+                    .with_context(|| format!("in {source}, block {id}"))?
+            }
+            "sensing_distanceto" if sprites::name_of(&src, b, "DISTANCETOMENU").is_none() => call(
+                "distance to",
+                vec![
+                    selector(b, "DISTANCETOMENU", &mut discard)?,
+                    sprites::location(source, false),
+                ],
+            ),
             "sensing_distanceto" => {
-                let obj = packet_object(&src, b, "DISTANCETOMENU", &mut discard)?;
+                let obj = object(sprites, &src, b, "DISTANCETOMENU", &mut discard)?;
                 call(
                     "distance XY",
-                    vec![position("player-1", false), position(&obj, false)],
+                    vec![
+                        sprites::location(source, false),
+                        sprites::location(&obj, false),
+                    ],
                 )
             }
             "sensing_of" => {
-                let obj = packet_object(&src, b, "OBJECT", &mut discard)?;
+                let obj = object(sprites, &src, b, "OBJECT", &mut discard)?;
                 match b["fields"]["PROPERTY"][0].as_str() {
-                    Some("x position") => comp(position(&obj, false), "x"),
-                    Some("y position") => comp(position(&obj, false), "y"),
-                    Some("direction") => {
-                        direction(car(&obj).context("direction requires a player")?)
-                    }
+                    Some("x position") => sprites::coordinate(&obj, "x"),
+                    Some("y position") => sprites::coordinate(&obj, "y"),
+                    Some("direction") => sprites::facing(&obj)?,
+                    Some(prop) if sprites.has(&obj) => sprites.property(&obj, prop)?,
                     _ => bail!("unsupported object property in {id}"),
                 }
             }
             "sensing_vectorof" => {
-                let menu = b["inputs"]["OBJECT"][1]
-                    .as_str()
-                    .context("dynamic vector target")?;
-                let target = src[menu]["fields"]["OBJECT"][0]
-                    .as_str()
-                    .context("unsupported dynamic vector target")?;
                 let prop = b["fields"]["PROPERTY"][0].as_str().unwrap_or("");
                 ensure!(
                     matches!(prop, "3D location" | "3D velocity"),
                     "unknown vector property {prop}"
                 );
-                ensure!(
-                    car(target).is_some() || target == "ball",
-                    "unsupported vector target {target}"
-                );
-                discard.insert(menu.to_string());
-                position(target, prop == "3D velocity")
+                let velocity = prop == "3D velocity";
+                if let Some(target) = sprites::name_of(&src, b, "OBJECT") {
+                    discard.insert(b["inputs"]["OBJECT"][1].as_str().unwrap().to_string());
+                    if sprites::packet(target) || sprites.has(target) {
+                        sprites::location(target, velocity)
+                    } else {
+                        eprintln!(
+                            "No sprite named {target} for block {id}. Using the v4 zero vector."
+                        );
+                        sprites::zero()
+                    }
+                } else {
+                    call(
+                        if velocity {
+                            "velocity of"
+                        } else {
+                            "location of"
+                        },
+                        vec![selector(b, "OBJECT", &mut discard)?],
+                    )
+                }
             }
             "sensing_rlbot_location" | "sensing_rlbot_velocity" => {
-                position("player-1", op.ends_with("velocity"))
+                sprites::location(source, op.ends_with("velocity"))
             }
+            "sensing_rlbot_pitch"
+            | "sensing_rlbot_roll"
+            | "sensing_rlbot_boost"
+            | "sensing_rlbot_defending_side"
+                if owner.is_some() =>
+            {
+                add(json!(0), json!(0))
+            }
+            "sensing_rlbot_degreesto" if owner.is_some() => mul(json!(0), comp(vec("VEC"), "x")),
             "sensing_rlbot_pitch" => angle(ours(), "pitch"),
             "sensing_rlbot_roll" => angle(ours(), "roll"),
             "sensing_rlbot_boost" => {
@@ -617,6 +724,7 @@ fn convert_stage(t: &mut V, blue: bool) -> Result<usize> {
     for id in discard {
         g.t["blocks"].as_object_mut().unwrap().shift_remove(&id);
     }
+    sprites::define(&mut g, sprites)?;
     install(&mut g, blue)?;
     Ok(g.made.len())
 }
@@ -720,8 +828,8 @@ pub fn convert(d: &mut V, blue: bool) -> Result<V> {
         ts.iter().filter(|t| t["isStage"] == true).count() == 1,
         "expected one stage"
     );
-    stage_only(d)?;
-    let defs = convert_stage(&mut d["targets"][0], blue)?;
+    let sprites = stage_only(d)?;
+    let defs = convert_stage(&mut d["targets"][0], blue, &sprites)?;
     let after = validate(d)?;
     Ok(
         json!({"input_blocks":before,"output_blocks":after,"helpers":defs,"pretend_blue_team":blue,"extension":EXT}),

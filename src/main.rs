@@ -1,6 +1,7 @@
 mod blocks;
 mod convert;
 mod helpers;
+mod sprites;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as V};

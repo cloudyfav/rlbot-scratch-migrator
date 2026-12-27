@@ -134,7 +134,8 @@ pub fn call(name: &str, args: Vec<V>) -> V {
     } else {
         format!("v4 · {name}{}", " %s".repeat(args.len()))
     };
-    let command = matches!(name, "next packet" | "wait seconds" | "delay from");
+    let command =
+        name.starts_with("move ") || matches!(name, "next packet" | "wait seconds" | "delay from");
     b["mutation"] = json!({"tagName":"mutation","children":[],"proccode":code,"warp":if matches!(name,"next packet"|"wait seconds"|"delay from"){"false"}else{"true"},"argumentids":json!(keys).to_string()});
     if !command {
         b["mutation"]["return"] = json!(if matches!(name, "both" | "either") {

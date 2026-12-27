@@ -175,6 +175,27 @@ pub fn install(g: &mut Builder, blue: bool) -> Result<()> {
                     not(not(arg("second"))),
                 ))],
             ),
+            "sine" => {
+                let angle = || local("acute angle");
+                let s = || local("sine value");
+                let correction = mul(sub(angle(), math("asin", s())), json!(PI / 180.));
+                (
+                    vec!["degrees"],
+                    vec![
+                        set("acute angle", arg("degrees")),
+                        cond(
+                            gt(angle(), json!(90)),
+                            vec![set("acute angle", sub(json!(180), angle()))],
+                        ),
+                        cond(
+                            lt(angle(), json!(-90)),
+                            vec![set("acute angle", sub(json!(-180), angle()))],
+                        ),
+                        set("sine value", math("sin", angle())),
+                        ret(add(s(), mul(correction, math("cos", angle())))),
+                    ],
+                )
+            }
             "float32" => (vec!["number"], float32()),
             "two decimals" => (vec!["number"], fixed()),
             "store vector" => (
