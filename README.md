@@ -6,6 +6,10 @@ Migrate RLBot v4 Scratch bots to RLBot v5 for TurboWarp
 > This project is currently an experimental proof of concept.
 > Conversion may be incomplete or produce unexpected results.
 
+> [!IMPORTANT]
+> Custom sprites are currently not supported.
+> If custom sprites are detected, the migration will abort with an error.
+
 ## Convert a bot
 
 Download the latest Release and extract it into your bot folder. Open a terminal there and replace bot.sb3 with the path to your Scratch (.sb3) file and replace bot-v5 with your desired output folder.
